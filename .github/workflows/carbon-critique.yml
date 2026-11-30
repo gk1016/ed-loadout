@@ -91,7 +91,7 @@ jobs:
           deny=$(jq -c '.permissions.deny += ($ARGS.positional | map("read_file(\(.))", "view_file(\(.))"))' \
             --args /home/gk1016/actions-runner-*/.credentials* <<< "${AGY_DENY//\$CI_HOME/$CI_HOME}")
           rc=0
-          "$AGY" -p "$prompt" --model "$CARBON_MODEL" --output-format json --print-timeout 15m \
+          "$AGY" -p "$prompt" --model "$CARBON_MODEL" --output-format json --print-timeout 25m \
             --sandbox --add-dir . --settings "$deny" \
             < /dev/null > "$RUNNER_TEMP/carbon.json" 2> "$RUNNER_TEMP/carbon.err" || rc=$?
           if [ "$rc" -ne 0 ] || ! jq -e '.status == "SUCCESS" and ((.response // "") | length > 0)' "$RUNNER_TEMP/carbon.json" > /dev/null; then

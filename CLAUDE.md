@@ -17,9 +17,12 @@ Qt 6 desktop app (`loadout.exe`, `cpp/` + `qml/`) over a Rust core (`rust/`, cra
    sets it) + `cargo clippy -- -D warnings`; `.\ship.ps1 -NoRelease` must end
    `=== VERIFY OK (no release) ===`; push main. Never leave commits unpushed on this
    machine.
-5. Releases only on explicit instruction. Path: `.github/workflows/release.yml` on a
-   `v*` tag attaches `LOADOUT_Setup.exe` to a GitHub Release (being adjusted by
-   Cowork for v0.3, ISSUES OBS-012). `ship.ps1` only verifies; it cuts no release.
+5. Releases only on explicit instruction. Path: the forge release kind
+   (`.gitea/workflows/code-wave-forge.yml`, `kind=release`) pushes main and the `v*`
+   tag to the forge, then to GitHub; GitHub `.github/workflows/release.yml` builds
+   on that tag and attaches `LOADOUT_Setup.exe` to a GitHub Release (ISSUES OBS-012).
+   GitHub is a force-mirror of forge main: nothing is committed there directly.
+   `ship.ps1` only verifies; it cuts no release.
 6. EVO-X2 is the sole build host. devmachine02 is the game machine only, never builds;
    its settings are mirrored in `fixtures/devmachine02/` and never edited to pass a test.
 7. A fix touching more than three files, or changing file-writing behaviour that a
@@ -48,10 +51,55 @@ When told "Execute claude/plans/<file>":
 Never fix during a survey pass. Never leave commits unpushed. Never release without an
 explicit instruction.
 
-## Running as the GitHub Action
+## Running headless (forge code-wave)
 
-When you run as claude-code-action (`.github/workflows/claude.yml`, triggered by
-`@claude` on an issue comment) or code-wave (`@code build`), there is nobody at the keyboard:
+The record is the forge (git.tacops.io). A wave is a typed dispatch of
+`.gitea/workflows/code-wave-forge.yml` (`kind=build`, `plan=claude/plans/<file>.md`);
+it runs Code headless on the EVO-X2 in the checkout named by `CHECKOUT` in
+`.gitea/forge-lane.env`, on a `code/<plan-slug>` branch cut from main. Nobody is
+at the keyboard:
+
+1. Follow the plan under the Execution role above, without the interactive
+   Plan-mode approval: read every file the plan names first; state any
+   contradiction with the code in the PR body and take the smallest faithful
+   reading.
+2. One commit per criterion, message naming the plan file. Build and test with
+   `BUILD_CMD` from `.gitea/forge-lane.env`; never run what `FORBIDDEN` names.
+   Never push main.
+3. Pushes go to the forge only, through `tools/forge.ps1 push
+   HEAD:refs/heads/<branch>`. Never `git push` to a GitHub remote; no `gh` writes.
+4. When done: full suite, push, write `claude/reports/<plan filename>`, commit,
+   push again, then a DRAFT PR on the forge: `tools/forge.ps1 pr -Title
+   '<plan's first heading>' -BodyFile <file> -Head <branch>` (adds the
+   `WIP: ` draft prefix, prints `PR_URL=<url>`). Body: criteria met with
+   evidence, not met and why, deviations, needs-Graham items. No `Closes`
+   line: the lane issue stays open. Print `PR_URL=<url>` on the last line.
+5. The workflow runs the Codex check on the diff after you and posts it with
+   the lifecycle comment on the lane issue (`LANE_ISSUE`) and Discord.
+6. Stop-and-ask hit: stop, commit what is sound, open the draft PR anyway with
+   a `## Stopped` section naming the question, print `PR_URL`.
+7. No release, no prod, no engine data. Never print a secret: `FORGE_TOKEN` and
+   `CLAUDE_CODE_OAUTH_TOKEN` are in the environment; only `tools/forge.ps1`
+   reads `FORGE_TOKEN`.
+8. The wave runs in Graham's logon session on the EVO-X2, so there is a desktop:
+   survey once per wave with `SURVEY_CMD` (`.\shots.ps1 -Survey <slug>`) after the
+   last commit outside `claude/**` and `*.md`; it passed only when `SURVEY_OK` is
+   in `SURVEY_LOG`. Push `_shots/uipass/survey-<slug>/` (with `SURVEY_SHA`, the
+   head it surveyed) alone as `ui/survey-<slug>` through `tools/forge.ps1 push`.
+   Everything a run touches is a scratch folder under `%TEMP%`: never the box's
+   real Elite Options dir, never the saved `LOADOUT.ini`, never an existing
+   LOADOUT install. Windows-only code stays behind `cfg(windows)` and its pure
+   logic is unit-tested.
+
+## Legacy GitHub lane (retired for this repo)
+
+ed-loadout is flipped to the forge (2026-12-05): GitHub build, code-wave, claude
+and verify-win are disabled, and GitHub is a force-mirror of forge main. Only
+`release.yml` still runs there (item 5 above). Kept for reference; none of it
+applies to a forge wave.
+
+When you ran as claude-code-action (`.github/workflows/claude.yml`, triggered by
+`@claude` on an issue comment) or code-wave (`@code build`), there was nobody at the keyboard:
 
 1. Take the plan path from the triggering comment and follow that plan file under the
    Execution role above, without the interactive Plan-mode approval: state any

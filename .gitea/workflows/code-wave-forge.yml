@@ -1,0 +1,850 @@
+# The forge code-wave lane for a Windows desktop app with a UI survey
+# (bts-template stacks/win-desktop-forge): ed-humint-native's lane
+# (claude/reference/native-code-wave-forge.yml in bts-template, native main
+# 315c101) with every app-specific value read from .gitea/forge-lane.env.
+# Runs on the EVO-X2 desktop seat (label win-forge, the interactive logon
+# runner). GitHub Actions ignores .gitea/. One comment from gk1016 on a forge
+# issue (not a PR):
+#
+#   @code build claude/plans/<file>      Execute the plan end to end in CHECKOUT
+#                                        on the desktop seat: branch code/<slug>,
+#                                        survey, report, Codex check. Branches go
+#                                        to the FORGE by URL and the draft PR
+#                                        opens on the forge (tools/forge.ps1).
+#                                        Nothing goes to GitHub.
+#   @code release beta|production [tag]  Release from CHECKOUT under the same
+#                                        guard and desktop lock: main from the
+#                                        forge, then main + the tag pushed to the
+#                                        FORGE (mandatory, the record) and then
+#                                        to GitHub (origin; mandatory too, so a
+#                                        'gh release create --target main' in
+#                                        the release script lands on the tagged
+#                                        commit, not a lagging mirror), then
+#                                        RELEASE_CMD. beta + no tag = the next
+#                                        v0.1.0-beta.N from GitHub Releases
+#                                        (highest N + 1); production names its
+#                                        tag. --model does not apply.
+#   Flags, after the command: --model <id> (default: the lane config MODEL).
+#
+# Typed dispatch (this instance delivers no issue_comment events to Actions):
+#   Actions -> code-wave-forge -> Run workflow, or POST
+#   $API/actions/workflows/code-wave-forge.yml/dispatches with
+#   {"ref":"main","inputs":{...}}. Inputs:
+#     kind     build|release (default build)
+#     plan     claude/plans/<file>.md (build)
+#     channel  beta|production (release, default beta)
+#     tag      v0.1.0-beta.N or vX.Y.Z (release, optional)
+#     model    model id; empty = the lane config MODEL
+#   parse turns them into the comment line above ('@code build <plan>' or
+#   '@code release <channel> [tag]', plus ' --model <model>' when set), so the
+#   same regexes validate both triggers. Lifecycle comments go to the lane
+#   issue (LANE_ISSUE) when the event carries no issue.
+#
+# Per-repo config: .gitea/forge-lane.env on main (read over the API by parse;
+# later steps read $env:RUNNER_TEMP\lane.json):
+#   CHECKOUT      the canonical checkout on the runner (default C:\lanes\<repo>)
+#   APP_EXE       the app's process name, no .exe: open = the wave does not start
+#                 (while APP_EXE, SURVEY_CMD or SURVEY_OK is still a TODO- token
+#                 the survey is 'not configured': a build runs without the
+#                 survey and the app-open guard and says so in the finish line;
+#                 a release still refuses)
+#   BUILD_CMD     prose: how Code builds + tests during a wave
+#   SURVEY_CMD    the one survey per wave; <slug> is replaced
+#   SURVEY_OK     the line that says the survey passed
+#   SURVEY_LOG    where that line is written (empty = the survey's own output,
+#                 which Code tees to the run's logs\survey.log); the workflow
+#                 moves it aside to <log>.prev before Code and reads it
+#                 after: no SURVEY_OK line written during the wave, no
+#                 image on ui/survey-<slug>, or a SURVEY_SHA there that is
+#                 not the wave's final head, fails the build as
+#                 'build done, survey MISSING'
+#   FORBIDDEN     prose: what a build wave must never run (release scripts)
+#   DIRTY_IGNORE  regex of tracked paths the build rewrites (not "dirty")
+#   SIBLINGS      prose: sibling checkouts the build needs (may be empty)
+#   RELEASE_CMD   PowerShell, run from CHECKOUT after the pushes; <tag> and
+#                 <chan> are replaced ($env:TAG / $env:CHAN are set too)
+#   RELEASE_OK    the line in RELEASE_CMD's output that says it shipped
+#                 (empty = exit code only)
+#   LANE_ISSUE    issue number for lifecycle comments (default 1)
+#   MODEL         default model id (default claude-opus-5-5)
+#
+# Gitea Actions: no concurrency: (unsupported - win-forge and the desktop lock
+# serialize), no vars.* (the lane config instead), no hosted runners, no uses:
+# steps. Secrets (user-level on git.tacops.io): CLAUDE_CODE_OAUTH_TOKEN,
+# DISCORD_WEBHOOK, FORGE_DISPATCH_TOKEN (a write:repository token for the code
+# step's forge.ps1 calls - the run token cannot create PRs (404)); plus the
+# run's own token (comments, the fetch of main, the release pushes to the
+# forge). The GitHub side of a release is the runner user's own git and gh
+# login, as in native's release-forge.yml.
+name: code-wave-forge
+
+on:
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      kind:
+        description: 'build or release'
+        required: true
+        default: 'build'
+        type: choice
+        options:
+          - build
+          - release
+      plan:
+        description: 'build: claude/plans/<file>.md'
+        required: false
+        default: ''
+      channel:
+        description: 'release: beta or production'
+        required: false
+        default: 'beta'
+        type: choice
+        options:
+          - beta
+          - production
+      tag:
+        description: 'release: v0.1.0-beta.N or vX.Y.Z; empty = next beta (beta only)'
+        required: false
+        default: ''
+      model:
+        description: 'model id; empty = the lane config MODEL'
+        required: false
+        default: ''
+
+jobs:
+  wave:
+    if: >-
+      github.event_name == 'workflow_dispatch' || (
+      github.event_name == 'issue_comment' && !github.event.issue.pull_request &&
+      github.event.comment.user.login == 'gk1016' && startsWith(github.event.comment.body, '@code ')
+      )
+    runs-on: win-forge
+    timeout-minutes: 300
+    defaults:
+      run:
+        shell: powershell
+    env:
+      # Literal, as native's lane: Gitea's server_url is the AppURL, which
+      # may carry a trailing slash.
+      FORGE: 'https://git.tacops.io'
+      FORGE_REPO: ${{ github.repository }}
+      API: https://git.tacops.io/api/v1/repos/${{ github.repository }}
+      RUN_URL: https://git.tacops.io/${{ github.repository }}/actions/runs/${{ github.run_number }}
+      # Dispatch carries no issue: lifecycle comments go to the lane issue
+      # (LANE_ISSUE). CHECKOUT and ISSUE_N come from the lane config: each step
+      # that needs them loads lane.json on its first line.
+      EVENT_ISSUE: ${{ github.event.issue.number }}
+      FORGE_TOKEN: ${{ github.token }}
+      HOOK: ${{ secrets.DISCORD_WEBHOOK }}
+    steps:
+      # Lane config from main first (.gitea/forge-lane.env over the API, as
+      # stacks/win-forge), then the GitHub lane's parse: first line, --model,
+      # the build/release regexes.
+      - id: parse
+        env:
+          BODY: ${{ github.event.comment.body }}
+          EVENT: ${{ github.event_name }}
+          IN_KIND: ${{ github.event.inputs.kind }}
+          IN_PLAN: ${{ github.event.inputs.plan }}
+          IN_CHAN: ${{ github.event.inputs.channel }}
+          IN_TAG: ${{ github.event.inputs.tag }}
+          IN_MODEL: ${{ github.event.inputs.model }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          function Out-Kv($k, $v) { [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "$k=$v`n") }
+          function Skip($why) { Write-Output "skip: $why"; Out-Kv go false; Out-Kv usage $why; exit 0 }
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          $cfg = [ordered]@{
+            CHECKOUT = "C:\lanes\$($env:FORGE_REPO.Split('/')[1])"; APP_EXE = ''
+            BUILD_CMD = 'the build and test commands CLAUDE.md names'
+            SURVEY_CMD = ''; SURVEY_OK = ''; SURVEY_LOG = ''
+            FORBIDDEN = 'any push to main, any release or deploy script, any write against a production host'
+            DIRTY_IGNORE = 'a^'; SIBLINGS = ''; RELEASE_CMD = ''; RELEASE_OK = ''; LANE_ISSUE = '1'; MODEL = 'claude-opus-5-5'
+          }
+          try {
+            $r = Invoke-RestMethod -Uri "$env:API/contents/.gitea/forge-lane.env?ref=main" -Headers @{ Authorization = "token $env:FORGE_TOKEN" } -TimeoutSec 30
+            $raw = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($r.content))
+            foreach ($line in ($raw -split "`r?`n")) { if ($line -match '^([A-Z_]+)=(.*)$') { $cfg[$Matches[1]] = $Matches[2].Trim() } }
+            Write-Output 'lane config: .gitea/forge-lane.env read'
+          } catch { Write-Output 'lane config: none on main, defaults' }
+          $cfg['ISSUE_N'] = if ("$env:EVENT_ISSUE".Trim()) { "$env:EVENT_ISSUE".Trim() } else { $cfg.LANE_ISSUE }
+          ($cfg | ConvertTo-Json -Compress) | Set-Content -Path (Join-Path $env:RUNNER_TEMP 'lane.json') -Encoding UTF8
+          # Dispatch: synthesize the comment line from the typed inputs; the
+          # parser below is the only validation for both triggers.
+          if ($env:EVENT -eq 'workflow_dispatch') {
+            if ($env:IN_KIND -eq 'release') { $env:BODY = "@code release $env:IN_CHAN $env:IN_TAG".Trim() }
+            else { $env:BODY = "@code $env:IN_KIND $env:IN_PLAN".Trim() }
+            if ("$env:IN_MODEL".Trim()) { $env:BODY = "$env:BODY --model $("$env:IN_MODEL".Trim())" }
+            # One line, so a newline in an input reaches the regexes instead of being cut.
+            $env:BODY = $env:BODY -replace '\s*\r?\n\s*', ' '
+          }
+          $first = ("$env:BODY" -split "`r?`n")[0].Trim()
+          $model = $cfg.MODEL
+          if ($first -match '\s--model\s+(\S+)') { $model = $Matches[1]; $first = $first -replace '\s--model\s+\S+', '' }
+          $kind = ''; $arg = ''; $chan = ''
+          if ($first -match '^@code\s+build\s+(claude/plans/[A-Za-z0-9._-]+\.md)$') { $kind = 'build'; $arg = $Matches[1] }
+          elseif ($first -match '^@code\s+release\s+(beta|production)(\s+(v\d+\.\d+\.\d+-beta\.\d+|v\d+\.\d+\.\d+))?$') { $kind = 'release'; $chan = $Matches[1]; $arg = "$($Matches[3])" }
+          else { Skip "usage: '@code build claude/plans/<file>' or '@code release beta|production [tag]' [--model id]; got: $first" }
+          if ($model -cnotmatch '^[a-z0-9.-]+$') { Skip "bad model id: $model; usage: '@code build claude/plans/<file>' or '@code release beta|production [tag]' [--model id]" }
+          Write-Output "$kind $chan $arg model=$model checkout=$($cfg.CHECKOUT)"
+          Out-Kv go true; Out-Kv kind $kind; Out-Kv arg $arg; Out-Kv chan $chan; Out-Kv model $model
+          exit 0
+
+      # A parse failure is a visible failed run with the usage line on the issue.
+      - name: usage notice
+        if: steps.parse.outputs.go == 'false'
+        env:
+          USAGE: ${{ steps.parse.outputs.usage }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $c = Get-Content (Join-Path $env:RUNNER_TEMP 'lane.json') -Raw | ConvertFrom-Json; $env:CHECKOUT = $c.CHECKOUT; $env:ISSUE_N = $c.ISSUE_N
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          $json = @{ body = "code-wave not started - $env:USAGE ($env:RUN_URL)" } | ConvertTo-Json -Compress
+          try { Invoke-RestMethod -Uri "$env:API/issues/$env:ISSUE_N/comments" -Method Post -Headers @{ Authorization = "token $env:FORGE_TOKEN" } -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($json)) -TimeoutSec 30 | Out-Null }
+          catch { Write-Output "forge comment failed with the Actions token (stop-and-ask: no personal token substituted): $($_.Exception.Message)" }
+          throw "code-wave not started - $env:USAGE"
+
+      # Build and release waves. The app open, an RDP session active, or this runner not
+      # in the interactive console (survey captures go black) stop the run with
+      # the reason on the issue and in Discord. So does a lane config that does
+      # not name the app and its survey (build) or its release command
+      # (release). Release: unset or still a TODO- token. Build: unset only -
+      # while APP_EXE, SURVEY_CMD or SURVEY_OK is still a TODO- token (a repo
+      # just put on the stack) the survey is not configured, and the build runs
+      # with the survey and the app-open guard skipped (output survey=off; the
+      # finish line says 'survey not configured'). RDP and console still apply.
+      - id: guard
+        if: steps.parse.outputs.go == 'true'
+        env:
+          KIND: ${{ steps.parse.outputs.kind }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $c = Get-Content (Join-Path $env:RUNNER_TEMP 'lane.json') -Raw | ConvertFrom-Json; $env:CHECKOUT = $c.CHECKOUT; $env:ISSUE_N = $c.ISSUE_N
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          $why = @()
+          $need = if ($env:KIND -eq 'release') { @('APP_EXE', 'RELEASE_CMD') } else { @('APP_EXE', 'SURVEY_CMD', 'SURVEY_OK') }
+          $todo = @(@('APP_EXE', 'SURVEY_CMD', 'SURVEY_OK') | Where-Object { "$($c.$_)" -match '^TODO-' })
+          $nosurvey = ($env:KIND -ne 'release') -and ($todo.Count -gt 0)
+          foreach ($k in $need) { if (-not "$($c.$k)".Trim() -or ("$($c.$k)" -match '^TODO-' -and -not $nosurvey)) { $why += "$k is not set in .gitea/forge-lane.env" } }
+          if (-not $nosurvey -and "$($c.APP_EXE)".Trim() -and (Get-Process $c.APP_EXE -ErrorAction SilentlyContinue)) { $why += "$($c.APP_EXE).exe is open on EVO-X2" }
+          $qs = @(query session 2>&1 | ForEach-Object { "$_" })
+          if ($qs | Where-Object { $_ -match '^\s*>?rdp-tcp#\d+\s+\S+\s+\d+\s+Active' }) { $why += 'an RDP session is active (the console would be a virtual display)' }
+          if (-not ($qs | Where-Object { $_ -match '^\s*>console\s' })) { $why += 'this runner is not in the interactive console session' }
+          if (-not (Test-Path (Join-Path $env:CHECKOUT '.git'))) { $why += "checkout missing: $env:CHECKOUT" }
+          Write-Output ($qs -join "`n")
+          if (-not $why.Count -and $nosurvey) {
+            [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "survey=off`n")
+            Write-Output "guard: survey not configured ($($todo -join ', ') still TODO- in .gitea/forge-lane.env) - survey and app-open guard skipped; console session, no active RDP"; exit 0
+          }
+          if (-not $why.Count) { Write-Output 'guard: app closed, console session, no active RDP'; exit 0 }
+          $line = "code-wave $env:KIND not started: $($why -join '; '). Close it and repeat the comment."
+          $json = @{ body = "$line ($env:RUN_URL)" } | ConvertTo-Json -Compress
+          try { Invoke-RestMethod -Uri "$env:API/issues/$env:ISSUE_N/comments" -Method Post -Headers @{ Authorization = "token $env:FORGE_TOKEN" } -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($json)) -TimeoutSec 30 | Out-Null }
+          catch { Write-Output "forge comment failed with the Actions token (stop-and-ask: no personal token substituted): $($_.Exception.Message)" }
+          if ($env:HOOK) {
+            $name = $env:FORGE_REPO.Split('/')[1]
+            $d = @{ content = (([string][char]0x2192) + " [$name] Decide: (forge) $line"); allowed_mentions = @{ parse = @() } } | ConvertTo-Json -Compress
+            try { Invoke-RestMethod -Uri $env:HOOK -Method Post -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($d)) | Out-Null } catch { Write-Output 'warning: discord post failed' }
+          }
+          throw $line
+
+      # Same file as every desktop-seat lane on this machine (code-wave,
+      # verify-win, native's release-forge): one desktop, and it also
+      # serializes the shared checkout. Waits up to 60 min as code-wave does;
+      # a lock older than the longest job (320 min) is stale and cleared.
+      # The guard ran before a wait of up to 60 min, so with the lock in hand
+      # the app-open / RDP / console guards run again: a failure releases the
+      # lock and stops the run here, before held=true (no later step runs),
+      # with the reason on the issue and in Discord as the guard does.
+      - id: lock
+        name: desktop lock
+        if: steps.parse.outputs.go == 'true'
+        env:
+          KIND: ${{ steps.parse.outputs.kind }}
+          SURVEY: ${{ steps.guard.outputs.survey }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $c = Get-Content (Join-Path $env:RUNNER_TEMP 'lane.json') -Raw | ConvertFrom-Json; $env:CHECKOUT = $c.CHECKOUT; $env:ISSUE_N = $c.ISSUE_N
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          $dir = 'C:\actions-runner-locks'; $f = Join-Path $dir 'win-desktop.lock'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $me = "forge $env:GITHUB_REPOSITORY run $env:GITHUB_RUN_ID"
+          $deadline = (Get-Date).AddMinutes(60)
+          while ($true) {
+            try {
+              $s = [IO.File]::Open($f, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+              $b = [Text.Encoding]::UTF8.GetBytes($me); $s.Write($b, 0, $b.Length); $s.Close()
+              Write-Output "desktop lock taken: $me"; break
+            } catch {
+              $item = Get-Item $f -ErrorAction SilentlyContinue
+              $holder = "$(Get-Content $f -Raw -ErrorAction SilentlyContinue)".Trim()
+              if (-not $item) { $holder = "lock file not creatable: $($_.Exception.Message)" }
+              elseif (((Get-Date) - $item.LastWriteTime).TotalMinutes -gt 320) { Remove-Item $f -Force -ErrorAction SilentlyContinue; continue }
+              if ((Get-Date) -gt $deadline) {
+                $line = "code-wave $env:KIND not started: desktop busy for 60 min ($holder). Repeat the comment when it frees."
+                $json = @{ body = "$line ($env:RUN_URL)" } | ConvertTo-Json -Compress
+                try { Invoke-RestMethod -Uri "$env:API/issues/$env:ISSUE_N/comments" -Method Post -Headers @{ Authorization = "token $env:FORGE_TOKEN" } -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($json)) -TimeoutSec 30 | Out-Null }
+                catch { Write-Output "forge comment failed: $($_.Exception.Message)" }
+                throw $line
+              }
+              Write-Output "desktop busy: $holder; waiting"; Start-Sleep -Seconds 30
+            }
+          }
+          # The guards again, now that the desktop is ours (app-open skipped as in
+          # the guard while the survey is not configured).
+          $why = @()
+          if ($env:SURVEY -ne 'off' -and "$($c.APP_EXE)".Trim() -and (Get-Process $c.APP_EXE -ErrorAction SilentlyContinue)) { $why += "$($c.APP_EXE).exe is open on EVO-X2" }
+          $qs = @(query session 2>&1 | ForEach-Object { "$_" })
+          if ($qs | Where-Object { $_ -match '^\s*>?rdp-tcp#\d+\s+\S+\s+\d+\s+Active' }) { $why += 'an RDP session is active (the console would be a virtual display)' }
+          if (-not ($qs | Where-Object { $_ -match '^\s*>console\s' })) { $why += 'this runner is not in the interactive console session' }
+          if ($why.Count) {
+            Write-Output ($qs -join "`n")
+            $holder = "$(Get-Content $f -Raw -ErrorAction SilentlyContinue)".Trim()
+            if ($holder -eq $me) { Remove-Item $f -Force -ErrorAction SilentlyContinue; Write-Output "desktop lock released: $me" }
+            $line = "code-wave $env:KIND not started: $($why -join '; ') (checked again after the wait for the desktop lock; lock released). Close it and repeat the comment."
+            $json = @{ body = "$line ($env:RUN_URL)" } | ConvertTo-Json -Compress
+            try { Invoke-RestMethod -Uri "$env:API/issues/$env:ISSUE_N/comments" -Method Post -Headers @{ Authorization = "token $env:FORGE_TOKEN" } -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($json)) -TimeoutSec 30 | Out-Null }
+            catch { Write-Output "forge comment failed: $($_.Exception.Message)" }
+            if ($env:HOOK) {
+              $name = $env:FORGE_REPO.Split('/')[1]
+              $d = @{ content = (([string][char]0x2192) + " [$name] Decide: (forge) $line"); allowed_mentions = @{ parse = @() } } | ConvertTo-Json -Compress
+              try { Invoke-RestMethod -Uri $env:HOOK -Method Post -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($d)) | Out-Null } catch { Write-Output 'warning: discord post failed' }
+            }
+            throw $line
+          }
+          Write-Output 'guard after lock: app closed, console session, no active RDP'
+          [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "held=true`nme=$me`n")
+          exit 0
+
+      # Lifecycle: started. A token that cannot comment stops the wave here,
+      # before any work (stop-and-ask: no personal token substituted).
+      - id: start
+        name: start notice
+        if: steps.lock.outputs.held == 'true'
+        env:
+          ARG: ${{ steps.parse.outputs.arg }}
+          MODEL: ${{ steps.parse.outputs.model }}
+          KIND: ${{ steps.parse.outputs.kind }}
+          CHAN: ${{ steps.parse.outputs.chan }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $c = Get-Content (Join-Path $env:RUNNER_TEMP 'lane.json') -Raw | ConvertFrom-Json; $env:CHECKOUT = $c.CHECKOUT; $env:ISSUE_N = $c.ISSUE_N
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          $what = if ($env:KIND -eq 'release') { "release $env:CHAN $env:ARG".Trim() } else { "build $env:ARG ($env:MODEL)" }
+          $json = @{ body = "code-wave started: $what in ``$env:CHECKOUT``. The checkout and the desktop are busy until the finish line. $env:RUN_URL" } | ConvertTo-Json -Compress
+          try { Invoke-RestMethod -Uri "$env:API/issues/$env:ISSUE_N/comments" -Method Post -Headers @{ Authorization = "token $env:FORGE_TOKEN" } -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($json)) -TimeoutSec 30 | Out-Null }
+          catch { throw "forge comment failed with the Actions token (stop-and-ask: no personal token substituted): $($_.Exception.Message)" }
+          if ($env:HOOK) {
+            $name = $env:FORGE_REPO.Split('/')[1]
+            $d = @{ content = (([string][char]0x2192) + " [$name] Code (forge): $what started - EVO-X2 busy, RDP stays closed"); allowed_mentions = @{ parse = @() } } | ConvertTo-Json -Compress
+            try { Invoke-RestMethod -Uri $env:HOOK -Method Post -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($d)) | Out-Null } catch { Write-Output 'warning: discord post failed' }
+          }
+          exit 0
+
+      # The CLI, once per box; the box's own npm. Never an API key: the code step
+      # authenticates with the subscription token only (code-wave.yml cli).
+      - id: cli
+        name: claude cli
+        if: steps.lock.outputs.held == 'true' && steps.parse.outputs.kind == 'build'
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $npmBin = Join-Path $env:APPDATA 'npm'
+          $env:PATH = "$npmBin;$env:PATH"
+          $v = (& claude --version 2>$null) -join ''
+          if (-not $v) { npm install -g @anthropic-ai/claude-code 2>&1 | Select-Object -Last 2; $v = (& claude --version 2>$null) -join '' }
+          if (-not $v) { throw 'claude cli not installed' }
+          Write-Output "claude $v"
+          [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "bin=$npmBin`n")
+          exit 0
+
+      # code-wave.yml code step, build branch only, with the instruction block
+      # ADAPTED for the forge: the branch rule checks the FORGE, and the survey
+      # and code branches and the draft PR go to the forge through
+      # tools/forge.ps1 (by URL / API). Flipped: main is fetched from the forge
+      # too; origin (GitHub) is a mirror and is never touched by this step.
+      - id: code
+        name: code
+        if: steps.lock.outputs.held == 'true' && steps.parse.outputs.kind == 'build'
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # The run token cannot create forge PRs (404, smoke run 7 / ISSUES 254):
+          # the code step's forge.ps1 calls use the write:repository secret instead.
+          FORGE_TOKEN: ${{ secrets.FORGE_DISPATCH_TOKEN }}
+          ARG: ${{ steps.parse.outputs.arg }}
+          MODEL: ${{ steps.parse.outputs.model }}
+          SURVEY: ${{ steps.guard.outputs.survey }}
+          NPM_BIN: ${{ steps.cli.outputs.bin }}
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $c = Get-Content (Join-Path $env:RUNNER_TEMP 'lane.json') -Raw | ConvertFrom-Json; $env:CHECKOUT = $c.CHECKOUT; $env:ISSUE_N = $c.ISSUE_N
+          $logs = Join-Path $env:RUNNER_TEMP 'logs'; New-Item -ItemType Directory -Force -Path $logs | Out-Null
+          function Fail($m) { [IO.File]::WriteAllText((Join-Path $logs 'fail.txt'), $m, (New-Object Text.UTF8Encoding $false)); throw $m }
+          if (-not $env:CLAUDE_CODE_OAUTH_TOKEN) { Fail 'secret CLAUDE_CODE_OAUTH_TOKEN is not set' }
+          if (-not $env:FORGE_TOKEN) { Fail 'no Actions token for the forge' }
+          if ($env:ANTHROPIC_API_KEY) { Remove-Item Env:ANTHROPIC_API_KEY }
+          $env:PATH = "$env:NPM_BIN;$env:PATH"
+          Set-Location $env:CHECKOUT
+          # Tracked edits block (a human's half-done work); untracked scratch dirs, the
+          # paths DIRTY_IGNORE names (what the build rewrites) and file-mode flips do not.
+          $dirty = @(git -c core.fileMode=false status --porcelain --untracked-files=no | Where-Object { $_ -and $_ -notmatch $c.DIRTY_IGNORE })
+          if ($dirty.Count) { Fail "checkout has tracked edits; a human left work here:`n$($dirty -join "`n")" }
+          # The forge is the record. main comes from the forge;
+          # origin (GitHub) is a mirror and is neither fetched nor written here.
+          $auth = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("x-access-token:$env:FORGE_TOKEN"))
+          git -c credential.helper= -c "http.extraHeader=Authorization: basic $auth" fetch -q "$env:FORGE/$env:FORGE_REPO.git" main
+          if ($LASTEXITCODE -ne 0) { Fail 'fetch of main from the forge failed' }
+          # Forge main as fetched: the build branch is cut from this commit, not from
+          # local main, which may be ahead of the forge (an unpushed commit).
+          $base = "$(git rev-parse FETCH_HEAD)".Trim()
+          if ($base -notmatch '^[0-9a-f]{40}$') { Fail 'forge main did not resolve after the fetch' }
+          git checkout -q main; if ($LASTEXITCODE -ne 0) { Fail 'git checkout main failed' }
+          git -c core.safecrlf=false merge -q --ff-only $base; if ($LASTEXITCODE -ne 0) { Fail 'ff-merge of forge main failed (local main diverged)' }
+          $slug = [IO.Path]::GetFileNameWithoutExtension($env:ARG) -replace '^\d{4}-\d{2}-\d{2}-', ''
+          $branch = "code/$slug"
+          $helper = Join-Path $env:CHECKOUT 'tools\forge.ps1'
+          if (-not (Test-Path $helper)) { Fail 'tools\forge.ps1 is not on main' }
+          $ex = "$(powershell -NoProfile -ExecutionPolicy Bypass -File $helper branch-exists $branch 2>&1 | Select-Object -Last 1)".Trim()
+          if ($ex -eq 'yes') { Fail "$branch already exists on the forge; finish or delete it first" }
+          if ($ex -ne 'no') { Fail "forge branch check failed: $ex" }
+          # -B: a stale local $branch with no forge counterpart (a cancelled run) is replaced.
+          git -c core.safecrlf=false checkout -q -B $branch $base; if ($LASTEXITCODE -ne 0) { Fail "git checkout -B $branch (forge main $base) failed" }
+          $fp = "powershell -NoProfile -ExecutionPolicy Bypass -File $helper"
+          $survey = $c.SURVEY_CMD -replace '<slug>', $slug
+          # The survey check step reads the same file after this step: SURVEY_LOG, or,
+          # when it is empty, the survey's own output tee'd to the run's logs.
+          $surveyFile = if ("$($c.SURVEY_LOG)".Trim()) { "$($c.SURVEY_LOG)".Trim() } else { Join-Path $logs 'survey.log' }
+          # Rotated before Code (to <log>.prev), so a SURVEY_OK line in it after Code
+          # was written during this wave, not left by an earlier survey of an older commit.
+          if ($env:SURVEY -ne 'off') {
+            $rot = if ([IO.Path]::IsPathRooted($surveyFile)) { $surveyFile } else { Join-Path $env:CHECKOUT $surveyFile }
+            if (Test-Path -LiteralPath $rot -PathType Leaf) {
+              Remove-Item -LiteralPath "$rot.prev" -Force -ErrorAction SilentlyContinue
+              Move-Item -LiteralPath $rot -Destination "$rot.prev" -Force -ErrorAction SilentlyContinue
+              if (Test-Path -LiteralPath $rot) { Fail "could not rotate the survey log before the wave ($rot)" }
+            }
+          }
+          $surveyLog = if ("$($c.SURVEY_LOG)".Trim()) { $surveyFile } else { "$surveyFile, where you write the survey's whole output (pipe it through Tee-Object -FilePath $surveyFile)" }
+          $sib = ''; if ("$($c.SIBLINGS)".Trim()) { $sib = " Sibling checkouts the build needs: $($c.SIBLINGS). If the plan changed one, run its tests and commit there on a local branch code/$slug (not its default branch, not pushed: the forge lane has no remote for it) and name that under needs-Graham in the PR body." }
+          # Survey not configured (guard, survey=off): Code is told to run none.
+          $surveyText = if ($env:SURVEY -eq 'off') {
+            "No survey is configured for this repo yet (APP_EXE, SURVEY_CMD or SURVEY_OK in .gitea/forge-lane.env is still a TODO- token): run no survey, push no ui/survey-$slug branch, and put the line 'survey not configured' under needs-Graham in the PR body and the report."
+          } else { @(
+            "Survey once per wave: after the last commit that changes anything outside claude/** and *.md, run $survey - it passed only when the line '$($c.SURVEY_OK)' is in $surveyLog; that one survey is the report's evidence and verify-win's.",
+            "The workflow checks the survey itself after you finish - that line in that log, written during this wave (the log was moved aside to <log>.prev just now, so only this wave's survey can put the line there), at least one image file under _shots/uipass/survey-$slug on the forge branch ui/survey-$slug, and SURVEY_SHA there naming the final head of $branch on the forge (or a head that $branch moved past with commits touching only claude/** and *.md) - and fails the wave as 'survey MISSING' if any of them is absent.",
+            "Before the PR, write that head (git rev-parse HEAD) to _shots/uipass/survey-$slug/SURVEY_SHA (the 40-character SHA alone, as ASCII: not PowerShell's > redirect, which writes UTF-16 and fails the check) and push the folder alone as ui/survey-$slug to the forge (a detached worktree off origin/main, git add -f, commit, then from inside that worktree: $fp push -Force HEAD:refs/heads/ui/survey-$slug); after it commit only claude/** or *.md, or verify-win surveys again."
+          ) -join ' ' }
+          $prompt = @(
+            "You are Claude Code running headless on the EVO-X2, the sole build host, in $env:CHECKOUT on branch $branch (cut from forge main just now). There is nobody at the keyboard. This wave was started from the forge (git.tacops.io), not GitHub.",
+            "Execute $env:ARG under CLAUDE.md's Execution role, with these changes to it: no interactive Plan-mode approval - read every file the plan names first, and if the plan contradicts the code, say so in the PR body and take the smallest faithful reading;",
+            "the whole plan is yours; one commit per criterion referencing the plan filename; build and test with $($c.BUILD_CMD), run the plan's verification, never leave the app running, never run $($c.FORBIDDEN), never push main.",
+            $surveyText,
+            "When done: run the full test suite, push this branch to the forge ($fp push HEAD:refs/heads/$branch), write claude/reports/<plan filename>, commit it here and push the branch to the forge again the same way, then open a DRAFT PR against main on the forge: write the body to a file and run $fp pr -Title '<title>' -BodyFile <file> -Head $branch (it adds the 'WIP: ' prefix, Gitea's draft marker, and prints PR_URL=<url>)",
+            "(title from the plan's first heading; body: criteria met with evidence, not met and why, deviations, needs-Graham items; no Closes line - the lane issue stays open) and print the PR URL on the last line as PR_URL=<url>.",
+            "This is the forge lane, so nothing goes to GitHub: never git push to origin (origin is GitHub) - not this branch, not ui/survey-$slug, not main - and never gh pr create or any other gh write.$sib",
+            "If a stop-and-ask condition in the plan is hit, stop, commit what is sound, open the draft PR anyway with a '## Stopped' section naming the question, and print PR_URL. Never print a secret: FORGE_TOKEN and CLAUDE_CODE_OAUTH_TOKEN in your environment are secrets - never echo, log or write them; only tools\forge.ps1 reads FORGE_TOKEN."
+          ) -join ' '
+          [IO.File]::WriteAllText((Join-Path $logs 'prompt.txt'), $prompt, (New-Object Text.UTF8Encoding $false))
+          Write-Output "running claude ($env:MODEL) in $env:CHECKOUT on $branch"
+          & claude -p $prompt --model $env:MODEL --dangerously-skip-permissions --output-format text 2>&1 |
+            ForEach-Object { "$_" } | Tee-Object -FilePath (Join-Path $logs 'code.out.log') | Select-Object -Last 40
+          $rc = $LASTEXITCODE
+          $out = Get-Content (Join-Path $logs 'code.out.log') -Raw -ErrorAction SilentlyContinue
+          $pr = ''
+          if ($out -match ('PR_URL=(' + [regex]::Escape($env:FORGE) + '/\S+/pulls/\d+)')) { $pr = $Matches[1] }
+          [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "rc=$rc`npr=$pr`nlogs=$logs`n")
+          if (-not $pr) { Fail "code finished (rc $rc) without a forge PR_URL line" }
+          exit 0
+
+      # Adversarial read of the diff, read-only, from WSL with the CI home's
+      # codex login; the same command and prompt file as code-wave.yml codex.
+      - id: codex
+        name: codex check
+        if: steps.lock.outputs.held == 'true' && steps.parse.outputs.kind == 'build'
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $c = Get-Content (Join-Path $env:RUNNER_TEMP 'lane.json') -Raw | ConvertFrom-Json; $env:CHECKOUT = $c.CHECKOUT; $env:ISSUE_N = $c.ISSUE_N
+          $logs = Join-Path $env:RUNNER_TEMP 'logs'
+          $drive = $env:CHECKOUT.Substring(0, 1).ToLower()
+          $win = "/mnt/$drive" + ($env:CHECKOUT.Substring(2) -replace '\\', '/')
+          $outWsl = '/tmp/codex-check-' + $env:GITHUB_RUN_ID + '.md'
+          $cmd = "cd '$win' && HOME=/home/gk1016/ci-home codex exec --sandbox read-only --ephemeral -o $outWsl 'Follow claude/review/codex-adversarial.md. The change is git diff main...HEAD.' >/dev/null 2>&1; cat $outWsl"
+          $txt = (wsl.exe -e bash -lc $cmd 2>&1) -join "`n"
+          if (-not $txt.Trim()) { $txt = 'codex produced no output' }
+          [IO.File]::WriteAllText((Join-Path $logs 'codex-check.md'), $txt, (New-Object Text.UTF8Encoding $false))
+          Write-Output ($txt.Substring(0, [Math]::Min(2000, $txt.Length)))
+          exit 0
+
+      # A PR URL alone does not pass a build: the survey has to have run and
+      # passed, and its captures have to be on the forge. Checked here, not
+      # taken from Code's word: the SURVEY_OK line in the survey log (the same
+      # file the prompt names), written during this wave (the code step moves
+      # the log aside to <log>.prev before Code, and it has to be newer than
+      # the prompt file, so an earlier survey's line does not pass), at least
+      # one image under _shots/uipass/survey-<slug> on the forge branch
+      # ui/survey-<slug>, and SURVEY_SHA there equal to the wave's final head
+      # (code/<slug> on the forge; a head that is SURVEY_SHA plus commits
+      # touching only claude/** and *.md counts, that is the report commit).
+      # Any missing: the finish line says 'build done,
+      # survey MISSING' and the run fails. After codex, so the PR still gets
+      # its Codex check. Skipped only when the survey is not configured (guard,
+      # survey=off).
+      - id: survey
+        name: survey check
+        if: steps.lock.outputs.held == 'true' && steps.parse.outputs.kind == 'build' && steps.guard.outputs.survey != 'off'
+        env:
+          ARG: ${{ steps.parse.outputs.arg }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $c = Get-Content (Join-Path $env:RUNNER_TEMP 'lane.json') -Raw | ConvertFrom-Json; $env:CHECKOUT = $c.CHECKOUT; $env:ISSUE_N = $c.ISSUE_N
+          $logs = Join-Path $env:RUNNER_TEMP 'logs'
+          function Fail($m) { [IO.File]::WriteAllText((Join-Path $logs 'fail.txt'), $m, (New-Object Text.UTF8Encoding $false)); throw $m }
+          Set-Location $env:CHECKOUT
+          $slug = [IO.Path]::GetFileNameWithoutExtension($env:ARG) -replace '^\d{4}-\d{2}-\d{2}-', ''
+          $miss = @()
+          $log = if ("$($c.SURVEY_LOG)".Trim()) { "$($c.SURVEY_LOG)".Trim() } else { Join-Path $logs 'survey.log' }
+          if (-not [IO.Path]::IsPathRooted($log)) { $log = Join-Path $env:CHECKOUT $log }
+          $since = (Get-Item -LiteralPath (Join-Path $logs 'prompt.txt') -ErrorAction SilentlyContinue).LastWriteTime
+          $li = Get-Item -LiteralPath $log -ErrorAction SilentlyContinue
+          if (-not $li) { $miss += "survey log not found ($log)" }
+          elseif (-not $since -or $li.LastWriteTime -lt $since) { $miss += "survey log not written during this wave ($log, last written $($li.LastWriteTime.ToString('s')))" }
+          elseif (-not (Select-String -LiteralPath $log -Pattern "$($c.SURVEY_OK)" -SimpleMatch -Quiet)) { $miss += "no '$($c.SURVEY_OK)' line in $log" }
+          $dir = "_shots/uipass/survey-$slug"
+          if (-not $env:FORGE_TOKEN) { $miss += 'no Actions token to read the forge' }
+          else {
+            $auth = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("x-access-token:$env:FORGE_TOKEN"))
+            # The wave's final head: code/<slug> as it is on the forge (what the PR carries).
+            $final = ''
+            git -c credential.helper= -c "http.extraHeader=Authorization: basic $auth" fetch -q "$env:FORGE/$env:FORGE_REPO.git" "refs/heads/code/$slug" 2>$null
+            if ($LASTEXITCODE -ne 0) { $miss += "code/$slug is not on the forge" }
+            else { $final = "$(git rev-parse FETCH_HEAD)".Trim() }
+            git -c credential.helper= -c "http.extraHeader=Authorization: basic $auth" fetch -q "$env:FORGE/$env:FORGE_REPO.git" "refs/heads/ui/survey-$slug" 2>$null
+            if ($LASTEXITCODE -ne 0) { $miss += "ui/survey-$slug is not on the forge" }
+            else {
+              $imgs = @(git ls-tree -r --name-only FETCH_HEAD -- $dir | Where-Object { "$_" -match '\.(png|jpe?g|bmp|gif|webp)$' })
+              if (-not $imgs.Count) { $miss += "ui/survey-$slug on the forge has no image file under $dir" }
+              else { Write-Output "ui/survey-${slug}: $($imgs.Count) image file(s) under $dir" }
+              # The survey has to be of this wave's final head: SURVEY_SHA equals it, or
+              # the head moved past it with claude/** and *.md only (the report commit,
+              # which the prompt puts after the survey).
+              $sha = "$(git show "FETCH_HEAD:$dir/SURVEY_SHA" 2>$null)".Trim()
+              if ($sha -notmatch '^[0-9a-f]{40}$') { $miss += "ui/survey-$slug on the forge has no $dir/SURVEY_SHA naming a commit" }
+              elseif ($final -and $sha -ne $final) {
+                git merge-base --is-ancestor $sha $final 2>$null
+                if ($LASTEXITCODE -ne 0) { $miss += "SURVEY_SHA $sha is not the final head $final of code/$slug, nor a commit under it: the survey is of another commit" }
+                else {
+                  $other = @(git diff --name-only $sha $final | Where-Object { $_ -and $_ -notmatch '^claude/' -and $_ -notmatch '\.md$' })
+                  if ($LASTEXITCODE -ne 0 -or $other.Count) { $miss += "SURVEY_SHA $sha is behind the final head $final of code/$slug by more than claude/** and *.md ($(@($other | Select-Object -First 5) -join ', ')): survey again" }
+                  else { Write-Output "SURVEY_SHA $sha; final head $final adds claude/** and *.md only" }
+                }
+              }
+              elseif ($final) { Write-Output "SURVEY_SHA = final head $final" }
+            }
+          }
+          if ($miss.Count) { Fail "survey MISSING: $($miss -join '; ')" }
+          Write-Output "survey: '$($c.SURVEY_OK)' in $log"
+          exit 0
+
+      # Release waves, in CHECKOUT, under the guard and the desktop lock above.
+      # Model: native's release-forge.yml (claude/reference/native-release-forge.yml
+      # in bts-template) for the ordering and the failure takeback; the version
+      # bump, build, verify and publish are the app's own RELEASE_CMD, run last.
+      # beta + no tag: the next v0.1.0-beta.N from GitHub Releases, highest N + 1
+      # (GitHub's list order is not numeric: s4 beta.10 sat after beta.6).
+      - id: rtag
+        name: release - resolve tag
+        if: steps.lock.outputs.held == 'true' && steps.parse.outputs.kind == 'release'
+        env:
+          CHAN: ${{ steps.parse.outputs.chan }}
+          TAG_IN: ${{ steps.parse.outputs.arg }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $logs = Join-Path $env:RUNNER_TEMP 'logs'; New-Item -ItemType Directory -Force -Path $logs | Out-Null
+          function Fail($m) { [IO.File]::WriteAllText((Join-Path $logs 'fail.txt'), $m, (New-Object Text.UTF8Encoding $false)); throw $m }
+          $tag = "$env:TAG_IN".Trim()
+          if (-not $tag) {
+            if ($env:CHAN -ne 'beta') { Fail 'a production release names its tag' }
+            # Filtered in PowerShell, as native does (a jq test() inside "$( )" loses its quotes).
+            $tags = @(gh api "repos/$env:GH_REPO/releases?per_page=100" --jq '.[].tag_name')
+            if ($LASTEXITCODE -ne 0) { Fail "gh api releases failed ($LASTEXITCODE)" }
+            $nums = @($tags | ForEach-Object { if ("$_" -match '^v0\.1\.0-beta\.(\d+)$') { [int]$Matches[1] } })
+            if (-not $nums.Count) { Fail 'cannot derive the next beta tag: no v0.1.0-beta.N release on GitHub' }
+            $tag = "v0.1.0-beta.$((($nums | Measure-Object -Maximum).Maximum) + 1)"
+          }
+          Write-Output "release $tag on $env:CHAN"
+          [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "tag=$tag`n")
+          exit 0
+
+      # The canonical checkout, not the runner workspace. Tracked edits are a
+      # human's half-done work and stop the run. main comes from the forge, and
+      # local main must END UP EQUAL to it: a local tip ahead of the forge is
+      # never published.
+      - id: rmain
+        name: release - pull main
+        if: steps.lock.outputs.held == 'true' && steps.parse.outputs.kind == 'release'
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $c = Get-Content (Join-Path $env:RUNNER_TEMP 'lane.json') -Raw | ConvertFrom-Json; $env:CHECKOUT = $c.CHECKOUT; $env:ISSUE_N = $c.ISSUE_N
+          $logs = Join-Path $env:RUNNER_TEMP 'logs'; New-Item -ItemType Directory -Force -Path $logs | Out-Null
+          function Fail($m) { [IO.File]::WriteAllText((Join-Path $logs 'fail.txt'), $m, (New-Object Text.UTF8Encoding $false)); throw $m }
+          Set-Location $env:CHECKOUT
+          $dirty = @(git -c core.fileMode=false status --porcelain --untracked-files=no | Where-Object { $_ -and $_ -notmatch $c.DIRTY_IGNORE })
+          if ($dirty.Count) { Fail "checkout has tracked edits; a human left work here:`n$($dirty -join "`n")" }
+          if (-not $env:FORGE_TOKEN) { Fail 'no Actions token for the forge' }
+          $auth = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("x-access-token:$env:FORGE_TOKEN"))
+          git -c credential.helper= -c "http.extraHeader=Authorization: basic $auth" fetch -q "$env:FORGE/$env:FORGE_REPO.git" main
+          if ($LASTEXITCODE -ne 0) { Fail 'fetch of main from the forge failed' }
+          git checkout -q main; if ($LASTEXITCODE -ne 0) { Fail 'git checkout main failed' }
+          git -c core.safecrlf=false merge -q --ff-only FETCH_HEAD; if ($LASTEXITCODE -ne 0) { Fail 'ff-merge of forge main failed (local main diverged)' }
+          # --ff-only also passes when local main is AHEAD of the forge (nothing
+          # to merge), and rpush would then publish those local commits. The
+          # release goes out only from the commit forge main is at.
+          $mine = "$(git rev-parse main)".Trim(); $forge = "$(git rev-parse FETCH_HEAD)".Trim()
+          if (-not $mine -or $mine -ne $forge) { Fail "local main differs from forge main (local $mine, forge $forge); nothing tagged, nothing pushed" }
+          Write-Output "main at $((git rev-parse --short HEAD).Trim())"
+          exit 0
+
+      # Before RELEASE_CMD. The FORGE first: it is the record and its push is
+      # mandatory. Then GitHub (origin), mandatory too on this stack: the
+      # release script's 'gh release create --target main' runs against GitHub,
+      # whose main otherwise lags the forge by up to a sync-mirrors interval,
+      # and the tag would land on the wrong commit. With main and the tag
+      # already there, the release resolves to this exact commit. A tag already
+      # on the forge at this commit is a re-run after a later step failed, and
+      # continues.
+      - id: rpush
+        name: release - push main + tag (forge, then GitHub)
+        if: steps.lock.outputs.held == 'true' && steps.parse.outputs.kind == 'release'
+        env:
+          TAG: ${{ steps.rtag.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $c = Get-Content (Join-Path $env:RUNNER_TEMP 'lane.json') -Raw | ConvertFrom-Json; $env:CHECKOUT = $c.CHECKOUT; $env:ISSUE_N = $c.ISSUE_N
+          $logs = Join-Path $env:RUNNER_TEMP 'logs'; New-Item -ItemType Directory -Force -Path $logs | Out-Null
+          function Fail($m) { [IO.File]::WriteAllText((Join-Path $logs 'fail.txt'), $m, (New-Object Text.UTF8Encoding $false)); throw $m }
+          Set-Location $env:CHECKOUT
+          $head = (git rev-parse HEAD).Trim()
+          $gh = "$(git remote get-url origin 2>$null)".Trim()
+          if ($gh -notmatch 'github\.com[:/]') { Fail "origin is not a GitHub remote ($gh); nothing pushed" }
+          $auth = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("x-access-token:$env:FORGE_TOKEN"))
+          $remote = "$(git -c credential.helper= -c "http.extraHeader=Authorization: basic $auth" ls-remote "$env:FORGE/$env:FORGE_REPO.git" "refs/tags/$env:TAG")".Trim()
+          if ($remote -and -not $remote.StartsWith($head)) { Fail "$env:TAG already exists on the forge at another commit: $remote" }
+          $local = "$(git rev-parse -q --verify "refs/tags/$env:TAG^{commit}" 2>$null)".Trim()
+          if ($local -and $local -ne $head) { Fail "local tag $env:TAG is at $local, not main ($head)" }
+          if (-not $local) {
+            git tag $env:TAG $head; if ($LASTEXITCODE -ne 0) { Fail 'git tag failed' }
+            [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "made=true`n")
+          }
+          git -c credential.helper= -c "http.extraHeader=Authorization: basic $auth" push -q --atomic "$env:FORGE/$env:FORGE_REPO.git" main "refs/tags/$env:TAG"
+          if ($LASTEXITCODE -ne 0) { Fail 'push to the forge failed - the release is not recorded, nothing went to GitHub' }
+          Write-Output "forge: main + $env:TAG at $head"
+          [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "forge=true`nhead=$head`n")
+          git push -q --atomic origin main "refs/tags/$env:TAG"
+          if ($LASTEXITCODE -ne 0) { Fail "push of main + $env:TAG to GitHub failed - not released (the forge has both; a re-run continues)" }
+          Write-Output "GitHub: main + $env:TAG at $head"
+          [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "github=true`n")
+          exit 0
+
+      # The app's own release path, as a PowerShell file run from CHECKOUT.
+      # Passes on exit code 0 and, when RELEASE_OK is set, that line in its
+      # output (release scripts do not all exit non-zero on a failed ship).
+      - id: rcmd
+        name: release - RELEASE_CMD
+        if: steps.lock.outputs.held == 'true' && steps.parse.outputs.kind == 'release'
+        env:
+          TAG: ${{ steps.rtag.outputs.tag }}
+          CHAN: ${{ steps.parse.outputs.chan }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $c = Get-Content (Join-Path $env:RUNNER_TEMP 'lane.json') -Raw | ConvertFrom-Json; $env:CHECKOUT = $c.CHECKOUT; $env:ISSUE_N = $c.ISSUE_N
+          $logs = Join-Path $env:RUNNER_TEMP 'logs'; New-Item -ItemType Directory -Force -Path $logs | Out-Null
+          function Fail($m) { [IO.File]::WriteAllText((Join-Path $logs 'fail.txt'), $m, (New-Object Text.UTF8Encoding $false)); throw $m }
+          Set-Location $env:CHECKOUT
+          $cmd = "$($c.RELEASE_CMD)" -replace '<tag>', $env:TAG -replace '<chan>', $env:CHAN
+          $f = Join-Path $logs 'release-cmd.ps1'; $log = Join-Path $logs 'release.log'
+          [IO.File]::WriteAllText($f, $cmd, (New-Object Text.UTF8Encoding $true))
+          Write-Output "RELEASE_CMD: $cmd"
+          powershell -NoProfile -ExecutionPolicy Bypass -File $f 2>&1 |
+            ForEach-Object { "$_" } | Tee-Object -FilePath $log | Select-Object -Last 40
+          $rc = $LASTEXITCODE
+          if ($rc -ne 0) { Fail "RELEASE_CMD failed (rc $rc); main + $env:TAG are pushed, the release is not complete" }
+          if ("$($c.RELEASE_OK)".Trim() -and -not (Select-String -Path $log -Pattern $c.RELEASE_OK -SimpleMatch -Quiet)) { Fail "RELEASE_CMD: no '$($c.RELEASE_OK)' line; main + $env:TAG are pushed, the release is not complete" }
+          if (Get-Process $c.APP_EXE -ErrorAction SilentlyContinue) { Fail "$($c.APP_EXE).exe left running after the release" }
+          Write-Output "released $env:TAG on $env:CHAN"
+          exit 0
+
+      # A release script that commits and pushes origin main itself (ship.ps1
+      # -CommitMsg) leaves GitHub main ahead of the forge, and the forge is the
+      # record: whatever origin/main gained on top of the pushed head goes to
+      # forge main, fast-forward only. No-op when origin/main did not move.
+      # Only after RELEASE_CMD passed: a failed release publishes nothing more
+      # to the forge (the takeback below runs instead).
+      - id: rsync
+        name: release - forge catch-up
+        if: steps.lock.outputs.held == 'true' && steps.rcmd.outcome == 'success'
+        env:
+          HEAD0: ${{ steps.rpush.outputs.head }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $c = Get-Content (Join-Path $env:RUNNER_TEMP 'lane.json') -Raw | ConvertFrom-Json; $env:CHECKOUT = $c.CHECKOUT; $env:ISSUE_N = $c.ISSUE_N
+          $logs = Join-Path $env:RUNNER_TEMP 'logs'; New-Item -ItemType Directory -Force -Path $logs | Out-Null
+          function Fail($m) { [IO.File]::WriteAllText((Join-Path $logs 'fail.txt'), $m, (New-Object Text.UTF8Encoding $false)); throw $m }
+          Set-Location $env:CHECKOUT
+          $gh = "$(git rev-parse -q --verify refs/remotes/origin/main 2>$null)".Trim()
+          if (-not $gh -or $gh -eq $env:HEAD0) { Write-Output 'forge catch-up: origin/main did not move'; exit 0 }
+          git merge-base --is-ancestor $env:HEAD0 $gh
+          if ($LASTEXITCODE -ne 0) { Fail "forge catch-up: origin/main ($gh) is not a descendant of the release head $env:HEAD0; forge main left alone" }
+          $auth = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("x-access-token:$env:FORGE_TOKEN"))
+          git -c credential.helper= -c "http.extraHeader=Authorization: basic $auth" push -q "$env:FORGE/$env:FORGE_REPO.git" "${gh}:refs/heads/main"
+          if ($LASTEXITCODE -ne 0) { Fail "forge catch-up failed: GitHub main is at $gh, ahead of the forge - push it to forge main before the next sync-mirrors run" }
+          Write-Output "forge catch-up: forge main at $gh"
+          exit 0
+
+      # RELEASE_CMD failed (or was cancelled): the takeback, as native's 'undo
+      # unpushed bump' (claude/reference/native-release-forge.yml :361-378).
+      # Commits RELEASE_CMD made on local main that reached no remote are taken
+      # back (reset --keep, as native), so local main is not left ahead of the
+      # forge; commits it already pushed to origin are left alone, as native
+      # leaves a pushed bump, and named in the finish line. Nothing is pushed to
+      # the forge from here.
+      - name: release - undo unpushed commits
+        if: always() && steps.rpush.outputs.github == 'true' && steps.rcmd.outcome != 'success'
+        env:
+          HEAD0: ${{ steps.rpush.outputs.head }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $c = Get-Content (Join-Path $env:RUNNER_TEMP 'lane.json') -Raw | ConvertFrom-Json; $env:CHECKOUT = $c.CHECKOUT; $env:ISSUE_N = $c.ISSUE_N
+          $logs = Join-Path $env:RUNNER_TEMP 'logs'; New-Item -ItemType Directory -Force -Path $logs | Out-Null
+          function Note($m) { Write-Output "takeback: $m"; [IO.File]::AppendAllText((Join-Path $logs 'fail.txt'), " | takeback: $m", (New-Object Text.UTF8Encoding $false)) }
+          Set-Location $env:CHECKOUT
+          $br = "$(git rev-parse --abbrev-ref HEAD)".Trim(); $head = "$(git rev-parse HEAD)".Trim()
+          if ($br -ne 'main') { Note "RELEASE_CMD left the checkout on '$br', not main; left alone"; exit 0 }
+          if ($head -eq $env:HEAD0) { Write-Output 'takeback: no local commit on top of the release head'; exit 0 }
+          git merge-base --is-ancestor $env:HEAD0 $head
+          if ($LASTEXITCODE -ne 0) { Note "local main ($head) is not a descendant of the release head $env:HEAD0; left alone"; exit 0 }
+          # What origin/main already has on top of the release head is pushed, not ours to take back.
+          $keep = $env:HEAD0
+          $gh = "$(git rev-parse -q --verify refs/remotes/origin/main 2>$null)".Trim()
+          if ($gh -and $gh -ne $env:HEAD0) {
+            git merge-base --is-ancestor $env:HEAD0 $gh; $a = $LASTEXITCODE
+            git merge-base --is-ancestor $gh $head
+            if ($a -eq 0 -and $LASTEXITCODE -eq 0) { $keep = $gh }
+          }
+          if ($keep -ne $head) {
+            $n = "$(git rev-list --count "$keep..$head")".Trim()
+            git reset -q --keep $keep
+            if ($LASTEXITCODE -ne 0) { Note "could not take back $n unpushed local commit(s); local main is ahead of the forge at $head"; throw 'takeback failed' }
+            Note "$n unpushed local commit(s) taken back; main at $((git rev-parse --short HEAD).Trim())"
+          }
+          if ($keep -ne $env:HEAD0) { Note "RELEASE_CMD pushed GitHub main to $keep before it failed; GitHub main is ahead of the forge and forge main is left alone - reconcile the two before the next release (it refuses while local main differs from forge main)" }
+          exit 0
+
+      # As native's local-tag takeback: a tag this run made locally that never
+      # reached the forge is deleted, so a later run does not find a stale
+      # local tag.
+      - name: release - undo unpushed tag
+        if: always() && steps.rpush.outputs.made == 'true' && steps.rpush.outputs.forge != 'true'
+        env:
+          TAG: ${{ steps.rtag.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $c = Get-Content (Join-Path $env:RUNNER_TEMP 'lane.json') -Raw | ConvertFrom-Json; $env:CHECKOUT = $c.CHECKOUT; $env:ISSUE_N = $c.ISSUE_N
+          Set-Location $env:CHECKOUT
+          git tag -d $env:TAG | Out-Null
+          Write-Output "local tag $env:TAG deleted (never pushed)"
+          exit 0
+
+      # Lifecycle: done with the forge PR link, or failed with the reason. No
+      # artifact upload (no uses: steps on the forge): the codex text and the
+      # transcript tail go in the comment, secrets redacted.
+      - id: finish
+        name: finish line
+        if: always() && steps.lock.outputs.held == 'true'
+        env:
+          ARG: ${{ steps.parse.outputs.arg }}
+          PR: ${{ steps.code.outputs.pr }}
+          DTOK: ${{ secrets.FORGE_DISPATCH_TOKEN }}
+          O_START: ${{ steps.start.outcome }}
+          O_CLI: ${{ steps.cli.outcome }}
+          O_CODE: ${{ steps.code.outcome }}
+          O_SURVEY: ${{ steps.survey.outcome }}
+          SURVEY: ${{ steps.guard.outputs.survey }}
+          KIND: ${{ steps.parse.outputs.kind }}
+          CHAN: ${{ steps.parse.outputs.chan }}
+          TAG: ${{ steps.rtag.outputs.tag }}
+          O_RTAG: ${{ steps.rtag.outcome }}
+          O_RMAIN: ${{ steps.rmain.outcome }}
+          O_RPUSH: ${{ steps.rpush.outcome }}
+          O_RCMD: ${{ steps.rcmd.outcome }}
+          O_RSYNC: ${{ steps.rsync.outcome }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $c = Get-Content (Join-Path $env:RUNNER_TEMP 'lane.json') -Raw | ConvertFrom-Json; $env:CHECKOUT = $c.CHECKOUT; $env:ISSUE_N = $c.ISSUE_N
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          $logs = Join-Path $env:RUNNER_TEMP 'logs'
+          function Redact([string]$t) {
+            if ($env:FORGE_TOKEN) { $t = $t.Replace($env:FORGE_TOKEN, '***') }
+            if ($env:DTOK) { $t = $t.Replace($env:DTOK, '***') }
+            $t -replace '(gho_|ghp_|gta_|sk-ant-|AQ\.)[A-Za-z0-9_\-\.]+', '$1***'
+          }
+          $rel = $env:KIND -eq 'release'
+          $ok = if ($rel) { $env:O_RCMD -eq 'success' -and $env:O_RSYNC -eq 'success' } else { $env:O_CODE -eq 'success' -and ($env:O_SURVEY -eq 'success' -or $env:SURVEY -eq 'off') }
+          $reason = "$(Get-Content (Join-Path $logs 'fail.txt') -Raw -ErrorAction SilentlyContinue)".Trim()
+          $at = if ($env:O_START -ne 'success') { 'start notice' } elseif ($rel) {
+            if ($env:O_RTAG -ne 'success') { 'resolve tag' } elseif ($env:O_RMAIN -ne 'success') { 'pull main' } elseif ($env:O_RPUSH -ne 'success') { 'push main + tag' } elseif ($env:O_RCMD -ne 'success') { 'RELEASE_CMD' } else { 'forge catch-up' }
+          } elseif ($env:O_CLI -ne 'success') { 'claude cli' } else { 'code' }
+          $tail = ''; $tlog = Join-Path $logs $(if ($rel) { 'release.log' } else { 'code.out.log' })
+          if (Test-Path $tlog) {
+            $t = Get-Content $tlog -Raw
+            if ($t.Length -gt 6000) { $t = $t.Substring($t.Length - 6000) }
+            $tail = Redact $t
+          }
+          $codex = ''
+          if (Test-Path (Join-Path $logs 'codex-check.md')) {
+            $codex = Redact (Get-Content (Join-Path $logs 'codex-check.md') -Raw)
+            if ($codex.Length -gt 8000) { $codex = $codex.Substring(0, 8000) + "`n...(truncated)" }
+          }
+          if ($rel) {
+            $what = "$env:CHAN $(if ($env:TAG) { $env:TAG } else { $env:ARG })".Trim()
+            if ($ok) { $head = "**code-wave release done**: $what"; $disc = "Release (forge): $what - main + tag on the forge and GitHub, RELEASE_CMD passed" }
+            else { $head = "**code-wave release failed** at ${at}: $what$(if ($reason) { " - $(Redact $reason)" })"; $disc = "Look: forge code-wave release failed - $env:RUN_URL" }
+          } elseif ($ok) {
+            $ns = if ($env:SURVEY -eq 'off') { ', survey not configured' } else { '' }
+            $head = "**code-wave build done**: $env:ARG -> $env:PR (draft on the forge)$ns"
+            $disc = "Code (forge): PR ready for review - $env:PR$ns"
+          } elseif ($env:O_CODE -eq 'success') {
+            # Code delivered a PR; the survey check did not pass (or did not run).
+            $head = "**code-wave build done, survey MISSING**: $env:ARG -> $env:PR (draft on the forge)$(if ($reason) { " - $(Redact $reason)" })"
+            $disc = "Look: forge code-wave build done, survey MISSING - $env:PR"
+          } else {
+            $head = "**code-wave build failed** at ${at}: $env:ARG$(if ($reason) { " - $(Redact $reason)" })"
+            $disc = "Look: forge code-wave build failed - $env:RUN_URL"
+          }
+          $body = @($head, '', "Run: $env:RUN_URL")
+          if ($codex) { $body += @('', '## Codex check', $codex) }
+          if ($tail) { $body += @('', "<details><summary>$(if ($rel) { 'Release log' } else { 'Code transcript' }) (tail)</summary>", '', '```', $tail, '```', '</details>') }
+          $json = @{ body = ($body -join "`n") } | ConvertTo-Json -Compress
+          $posted = $true
+          try { Invoke-RestMethod -Uri "$env:API/issues/$env:ISSUE_N/comments" -Method Post -Headers @{ Authorization = "token $env:FORGE_TOKEN" } -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($json)) -TimeoutSec 30 | Out-Null }
+          catch { $posted = $false; Write-Output "forge comment failed with the Actions token (stop-and-ask: no personal token substituted): $($_.Exception.Message)" }
+          if ($env:HOOK) {
+            $name = $env:FORGE_REPO.Split('/')[1]
+            $d = @{ content = (([string][char]0x2192) + " [$name] $disc"); allowed_mentions = @{ parse = @() } } | ConvertTo-Json -Compress
+            try { Invoke-RestMethod -Uri $env:HOOK -Method Post -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($d)) | Out-Null } catch { Write-Output 'warning: discord post failed' }
+          }
+          if (-not $posted) { throw 'finish comment not posted' }
+          exit 0
+
+      - name: desktop unlock
+        if: always() && steps.lock.outputs.held == 'true'
+        env:
+          ME: ${{ steps.lock.outputs.me }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $f = 'C:\actions-runner-locks\win-desktop.lock'
+          $holder = "$(Get-Content $f -Raw -ErrorAction SilentlyContinue)".Trim()
+          if ($holder -eq $env:ME) { Remove-Item $f -Force; Write-Output "desktop lock released: $env:ME" } else { Write-Output "lock is not ours ($holder); left alone" }
+          exit 0

@@ -1,0 +1,388 @@
+# The two Carbon (Gemini 4 Carbon) review lanes on the forge: the ports of
+# core/.github/workflows/carbon-critique.yml and carbon-ui.yml (bts-template
+# core-forge/, plan 2026-12-05-carbon-notify-forge). One critique per run,
+# posted on the lane issue (LANE_ISSUE in .gitea/forge-lane.env, default 1).
+#
+# Trigger: typed dispatch only (this Gitea delivers no issue_comment events to
+# Actions): Actions -> carbon-forge -> Run workflow, or
+#   POST $API/actions/workflows/carbon-forge.yml/dispatches
+#   {"ref":"main","inputs":{"kind":"critique","target":"claude/plans/<file>.md"}}
+#   {"ref":"main","inputs":{"kind":"ui","target":"<tag> [vs <tag>]","probe":"true"}}
+# with a write:repository token (the run token cannot dispatch, 403).
+#   kind=critique  target = a plan on main; brief claude/review/carbon-critique.md
+#   kind=ui        target = <tag> [vs <tag>]: the survey on branch ui/survey-<tag>,
+#                  folder _shots/uipass/survey-<tag>/ with index.md; brief
+#                  claude/review/carbon-ui.md. probe=true asks only whether
+#                  Carbon can see the pixels of one capture.
+#
+# agy runs as a plain workflow step, never from Claude, read-only only because
+# of the deny rules in AGY_DENY (agy print mode without them writes files and
+# runs commands, measured on 1.5.7). The agy call, AGY_DENY and the prompts are
+# the GitHub files', except AGY_DENY adds the forge runner's own secrets
+# (act_runner-forge, .forge.env, .bts, gitea, ...). Two things differ around the call, both so that
+# nothing about agy's credentials changes on this runner:
+#   - HOME: the forge runner runs with gk1016's real HOME; agy runs with
+#     HOME=$CI_HOME, the same login, config and flock shim as on the GitHub
+#     lane (code-wave-forge does the same for codex).
+#   - env: agy never sees a token. No step that runs agy has FORGE_TOKEN, and
+#     the runner's own ACTIONS_RUNTIME_TOKEN is dropped from agy's environment.
+#     The clones carry the token in a one-shot header, never in .git/config.
+#
+# Per-repo config, optional keys in .gitea/forge-lane.env on main (the GitHub
+# lane's vars.BTS_UI_*): UI_KIND (what the captures show, default "an
+# application"), UI_SOURCE (UI source dir, e.g. qml), UI_PROBE_SHOT (probe
+# capture file name after "survey-<tag>-"; default: the first JPG).
+#
+# Gitea Actions here: no uses:, no vars.*, no concurrency:.
+name: carbon-forge
+
+on:
+  workflow_dispatch:
+    inputs:
+      kind:
+        description: 'critique (a plan) or ui (a survey)'
+        required: true
+        default: 'critique'
+        type: choice
+        options:
+          - critique
+          - ui
+      target:
+        description: 'critique: claude/plans/<file>.md   ui: <tag> [vs <tag>]'
+        required: true
+        default: ''
+      probe:
+        description: 'ui only: true = ask only whether Carbon can see one capture'
+        required: false
+        default: ''
+
+jobs:
+  carbon:
+    runs-on: wsl-forge
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      AGY: /usr/local/bin/agy
+      CARBON_MODEL: gemini-4-carbon-high
+      REPO: ${{ github.repository }}
+      SERVER_URL: ${{ github.server_url }}
+      RUN_NUMBER: ${{ github.run_number }}
+      IN_KIND: ${{ github.event.inputs.kind }}
+      IN_TARGET: ${{ github.event.inputs.target }}
+      IN_PROBE: ${{ github.event.inputs.probe }}
+      # The one place the shared CI HOME is named (frago plan 2026-11-14-pipeline-v2 C2).
+      # The agy step fills in $CI_HOME and adds every
+      # /home/gk1016/actions-runner-*/.credentials* (agy deny rules do not glob).
+      CI_HOME: /home/gk1016/ci-home
+      AGY_DENY: >-
+        {"permissions":{"deny":["write_file(/)","command(*)","command",
+        "read_file($CI_HOME)","view_file($CI_HOME)",
+        "read_file(/home/gk1016/.ssh)","view_file(/home/gk1016/.ssh)",
+        "read_file(/home/gk1016/.config)","view_file(/home/gk1016/.config)",
+        "read_file(/home/gk1016/.claude)","view_file(/home/gk1016/.claude)",
+        "read_file(/home/gk1016/.codex)","view_file(/home/gk1016/.codex)",
+        "read_file(/home/gk1016/.gemini)","view_file(/home/gk1016/.gemini)",
+        "read_file(/proc)","view_file(/proc)",
+        "read_file(/home/gk1016/act_runner-forge)","view_file(/home/gk1016/act_runner-forge)",
+        "read_file(/home/gk1016/.forge.env)","view_file(/home/gk1016/.forge.env)",
+        "read_file(/home/gk1016/.bts)","view_file(/home/gk1016/.bts)",
+        "read_file(/home/gk1016/.git-credentials)","view_file(/home/gk1016/.git-credentials)",
+        "read_file(/home/gk1016/.aws)","view_file(/home/gk1016/.aws)",
+        "read_file(/home/gk1016/.docker)","view_file(/home/gk1016/.docker)",
+        "read_file(/home/gk1016/.npmrc)","view_file(/home/gk1016/.npmrc)",
+        "read_file(/home/gk1016/.cargo/credentials)","view_file(/home/gk1016/.cargo/credentials)",
+        "read_file(/home/gk1016/.cargo/credentials.toml)","view_file(/home/gk1016/.cargo/credentials.toml)",
+        "read_file(/home/gk1016/gitea)","view_file(/home/gk1016/gitea)",
+        "read_url_content","search_web"]}}
+    steps:
+      # main into a fresh $RUNNER_TEMP/ws (no actions/checkout on this Gitea),
+      # then the lane config from it. Before the parse: a bad dispatch is
+      # answered on the lane issue, so the issue number comes first.
+      - id: main
+        env:
+          FORGE_TOKEN: ${{ github.token }}
+          DISPATCH_TOKEN: ${{ secrets.FORGE_DISPATCH_TOKEN }}
+        run: |
+          set -euo pipefail
+          WS="$RUNNER_TEMP/ws"; rm -rf "$WS" "$RUNNER_TEMP/reason" "$RUNNER_TEMP/carbon.json" "$RUNNER_TEMP/carbon.err"
+          export GIT_TERMINAL_PROMPT=0
+          ok=false
+          for t in "$FORGE_TOKEN" "$DISPATCH_TOKEN"; do
+            [ -n "$t" ] || continue
+            auth=$(printf 'x-access-token:%s' "$t" | base64 -w0)
+            rm -rf "$WS"
+            if git -c credential.helper= -c "http.extraHeader=Authorization: basic $auth" clone -q --depth 1 --branch main "${SERVER_URL%/}/$REPO.git" "$WS" 2> /dev/null; then ok=true; break; fi
+          done
+          [ "$ok" = true ] || { echo "checkout of main from the forge failed" > "$RUNNER_TEMP/reason"; exit 1; }
+          cfg="$WS/.gitea/forge-lane.env"
+          val() { [ -f "$cfg" ] && sed -n -E "s/^$1=(.*)$/\1/p" "$cfg" | tail -n1 | tr -d '\r' || true; }
+          issue=$(val LANE_ISSUE); [[ "$issue" =~ ^[0-9]+$ ]] || issue=1
+          kind=$(val UI_KIND); [ -n "$kind" ] || kind='an application'
+          {
+            echo "issue=$issue"
+            echo "ui_kind=$kind"
+            echo "ui_source=$(val UI_SOURCE)"
+            echo "probe_shot=$(val UI_PROBE_SHOT)"
+          } >> "$GITHUB_OUTPUT"
+
+      - id: args
+        run: |
+          set -euo pipefail
+          kind=$(printf '%s' "$IN_KIND" | tr -d '\r\n[:space:]')
+          first=$(printf '%s' "$IN_TARGET" | tr -d '\r\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+          probe=false
+          case "$(printf '%s' "$IN_PROBE" | tr -d '\r\n[:space:]' | tr 'A-Z' 'a-z')" in
+            true|1|yes|probe) probe=true ;;
+            ''|false|0|no) ;;
+            *) echo "probe must be true or empty; got: $IN_PROBE" > "$RUNNER_TEMP/reason"; exit 1 ;;
+          esac
+          path=""; tag=""; vs=""
+          case "$kind" in
+            critique)
+              re='^(claude/plans/[A-Za-z0-9._-]+\.md)$'
+              if [[ ! "$first" =~ $re ]]; then
+                echo "not a plan path: $first" > "$RUNNER_TEMP/reason"; exit 1
+              fi
+              path=${BASH_REMATCH[1]}
+              [ "$probe" = false ] || { echo "probe is for kind=ui" > "$RUNNER_TEMP/reason"; exit 1; } ;;
+            ui)
+              re='^([a-z0-9-]+)([[:space:]]+vs[[:space:]]+([a-z0-9-]+))?$'
+              if [[ ! "$first" =~ $re ]]; then
+                echo "usage: kind=ui target=<tag> [vs <tag>]; got: $first" > "$RUNNER_TEMP/reason"; exit 1
+              fi
+              tag=${BASH_REMATCH[1]}; vs=${BASH_REMATCH[3]} ;;
+            *) echo "kind must be critique or ui; got: $kind" > "$RUNNER_TEMP/reason"; exit 1 ;;
+          esac
+          {
+            echo "kind=$kind"
+            echo "path=$path"
+            echo "probe=$probe"
+            echo "tag=$tag"
+            echo "vs=$vs"
+          } >> "$GITHUB_OUTPUT"
+
+      # kind=ui: the survey branches, each to _survey/<tag>, only its folder.
+      - if: steps.args.outputs.kind == 'ui'
+        env:
+          FORGE_TOKEN: ${{ github.token }}
+          DISPATCH_TOKEN: ${{ secrets.FORGE_DISPATCH_TOKEN }}
+          TAG: ${{ steps.args.outputs.tag }}
+          VS: ${{ steps.args.outputs.vs }}
+        run: |
+          set -euo pipefail
+          WS="$RUNNER_TEMP/ws"
+          export GIT_TERMINAL_PROMPT=0
+          for s in "$TAG" $VS; do
+            ok=false
+            for t in "$FORGE_TOKEN" "$DISPATCH_TOKEN"; do
+              [ -n "$t" ] || continue
+              auth=$(printf 'x-access-token:%s' "$t" | base64 -w0)
+              rm -rf "$WS/_survey/$s"
+              if git -c credential.helper= -c "http.extraHeader=Authorization: basic $auth" clone -q --depth 1 --sparse --branch "ui/survey-$s" "${SERVER_URL%/}/$REPO.git" "$WS/_survey/$s" 2> /dev/null; then ok=true; break; fi
+            done
+            [ "$ok" = true ] || { echo "no branch ui/survey-$s on the forge" > "$RUNNER_TEMP/reason"; exit 1; }
+            git -C "$WS/_survey/$s" sparse-checkout set "_shots/uipass/survey-$s"
+          done
+
+      - id: plan
+        env:
+          FORGE_TOKEN: ${{ github.token }}
+          ISSUE: ${{ steps.main.outputs.issue }}
+          KIND: ${{ steps.args.outputs.kind }}
+          PLAN_PATH: ${{ steps.args.outputs.path }}
+          PROBE: ${{ steps.args.outputs.probe }}
+          TAG: ${{ steps.args.outputs.tag }}
+          VS: ${{ steps.args.outputs.vs }}
+        run: |
+          set -euo pipefail
+          WS="$RUNNER_TEMP/ws"; cd "$WS"
+          API="${SERVER_URL%/}/api/v1/repos/$REPO"
+          # Every comment under an API path as one JSON array, oldest first
+          # (the gh api --paginate of the GitHub files).
+          comments() {
+          python3 - "$API/$1" <<'PY'
+          import json, os, sys, urllib.request
+          out, seen, page = [], set(), 1
+          while page <= 400:
+              sep = '&' if '?' in sys.argv[1] else '?'
+              req = urllib.request.Request(f"{sys.argv[1]}{sep}limit=50&page={page}",
+                                           headers={"Authorization": "token " + os.environ["FORGE_TOKEN"]})
+              got = json.load(urllib.request.urlopen(req, timeout=60))
+              new = [c for c in got if c["id"] not in seen]
+              if not new:
+                  break
+              seen.update(c["id"] for c in new); out += new; page += 1
+          print(json.dumps(sorted(out, key=lambda c: c["id"])))
+          PY
+          }
+          dir=""; name=""
+          if [ "$KIND" = critique ]; then
+            path=$PLAN_PATH
+            if [ ! -f "$path" ]; then
+              echo "no such plan on main: $path" > "$RUNNER_TEMP/reason"; exit 1
+            fi
+            [ -f claude/review/carbon-critique.md ] || { echo "no claude/review/carbon-critique.md on main" > "$RUNNER_TEMP/reason"; exit 1; }
+            sha=$(git rev-parse "HEAD:$path")
+            marker="<!-- carbon-critique $sha -->"
+          else
+            [ "$PROBE" = true ] || [ -f claude/review/carbon-ui.md ] || { echo "no claude/review/carbon-ui.md on main" > "$RUNNER_TEMP/reason"; exit 1; }
+            rel="_shots/uipass/survey-$TAG"
+            dir="$WS/_survey/$TAG/$rel"
+            if [ ! -f "$dir/index.md" ]; then
+              echo "no survey index at ui/survey-$TAG:$rel/index.md" > "$RUNNER_TEMP/reason"; exit 1
+            fi
+            # An index with no captures beside it is not a survey: agy would critique the index text alone.
+            if [ -z "$(find "$dir" -maxdepth 1 -type f \( -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' \) -print -quit)" ]; then
+              echo "survey has no captures" > "$RUNNER_TEMP/reason"; exit 1
+            fi
+            sha=$(git -C "_survey/$TAG" rev-parse "HEAD:$rel/index.md")
+            name="$TAG"
+            if [ -n "$VS" ]; then
+              vrel="_shots/uipass/survey-$VS"
+              [ -f "_survey/$VS/$vrel/index.md" ] || { echo "no survey index at ui/survey-$VS" > "$RUNNER_TEMP/reason"; exit 1; }
+              name="$TAG-vs-$VS"
+              sha="$sha-$(git -C "_survey/$VS" rev-parse "HEAD:$vrel/index.md" | cut -c1-12)"
+              # The earlier critique, from any issue in the repo: its findings are
+              # what the vs run marks fixed / partly / not. A plain critique of
+              # <vs> or a "<vs>-vs-<older>" one both count; newest wins. The
+              # marker must start a line: a comment that quotes the marker text
+              # is not a critique.
+              if [ "$PROBE" != true ]; then
+                comments "issues/comments" \
+                  | jq -c --arg v "$VS" 'map(select(.body | test("(^|\n)<!-- carbon-ui \($v)(-vs-[^ ]+)? "))) | last // empty' \
+                  > "$RUNNER_TEMP/earlier.json"
+                jq -r '.body // empty' "$RUNNER_TEMP/earlier.json" > "$RUNNER_TEMP/earlier.md"
+                echo "earlier carbon-ui $VS critique: comment $(jq -r '.id // "none"' "$RUNNER_TEMP/earlier.json")"
+                if [ ! -s "$RUNNER_TEMP/earlier.md" ]; then
+                  echo "no earlier carbon-ui $VS critique found in this repo's issue comments" > "$RUNNER_TEMP/reason"; exit 1
+                fi
+              fi
+            fi
+            if [ "$PROBE" = true ]; then marker="<!-- carbon-ui-probe $name $sha -->"; else marker="<!-- carbon-ui $name $sha -->"; fi
+          fi
+          skip=false
+          # To a file first: a failed read fails the step instead of reading as "not posted".
+          comments "issues/$ISSUE/comments" > "$RUNNER_TEMP/here.json" || { echo "could not read the comments of #$ISSUE" > "$RUNNER_TEMP/reason"; exit 1; }
+          if jq -r '.[].body' "$RUNNER_TEMP/here.json" | grep -F -- "$marker" > /dev/null; then
+            skip=true
+            echo "$marker already posted on #$ISSUE; nothing to do" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          fi
+          {
+            echo "sha=$sha"
+            echo "dir=$dir"
+            echo "name=$name"
+            echo "marker=$marker"
+            echo "skip=$skip"
+          } >> "$GITHUB_OUTPUT"
+
+      # No FORGE_TOKEN here, and the runner's own tokens are dropped from agy's
+      # environment: agy gets nothing it could leak.
+      - id: agy
+        if: steps.plan.outputs.skip == 'false'
+        continue-on-error: true
+        env:
+          KIND: ${{ steps.args.outputs.kind }}
+          PLAN_PATH: ${{ steps.args.outputs.path }}
+          PROBE: ${{ steps.args.outputs.probe }}
+          TAG: ${{ steps.args.outputs.tag }}
+          VS: ${{ steps.args.outputs.vs }}
+          DIR: ${{ steps.plan.outputs.dir }}
+          UI_KIND: ${{ steps.main.outputs.ui_kind }}
+          UI_SOURCE: ${{ steps.main.outputs.ui_source }}
+          PROBE_SHOT: ${{ steps.main.outputs.probe_shot }}
+        run: |
+          set -euo pipefail
+          WS="$RUNNER_TEMP/ws"; cd "$WS"
+          if [ "$KIND" = critique ]; then
+            limit=25m
+            prompt="$(cat claude/review/carbon-critique.md)
+
+          Plan file: $PLAN_PATH
+          ----- PLAN TEXT -----
+          $(cat "$PLAN_PATH")"
+          elif [ "$PROBE" = true ]; then
+            limit=20m
+            if [ -n "$PROBE_SHOT" ]; then
+              img="$DIR/survey-$TAG-$PROBE_SHOT"
+            else
+              img=$(find "$DIR" -maxdepth 1 -name '*.jpg' | LC_ALL=C sort | head -n1)
+            fi
+            [ -n "$img" ] && [ -f "$img" ] || { echo "probe image missing: ${img:-no JPG in $DIR}" > "$RUNNER_TEMP/reason"; exit 1; }
+            prompt="Use your file-viewing tool to open this image file: $img
+          It is a screenshot of $UI_KIND. Look at the pixels, not at any source code: do not open any other file.
+          Name two UI elements you can see in the image, each with its exact on-screen text and where it sits (e.g. top-left, centre).
+          If your tools cannot show you the pixels of an image file, reply with exactly: CANNOT VIEW IMAGES"
+          else
+            limit=20m
+            vsnote=""
+            if [ -n "$VS" ]; then
+              vsnote="This is a vs run: the earlier survey is $WS/_survey/$VS/_shots/uipass/survey-$VS (its index.md is below the first). Its critique is below that: mark each of its findings fixed / partly / not against the new images, as the brief says.
+          ----- index.md ($VS) -----
+          $(cat "$WS/_survey/$VS/_shots/uipass/survey-$VS/index.md")
+          ----- earlier critique ($VS) -----
+          $(cat "$RUNNER_TEMP/earlier.md")"
+            fi
+            srcnote=""
+            [ -n "$UI_SOURCE" ] && srcnote=" The UI source is under $WS/$UI_SOURCE."
+            prompt="$(cat claude/review/carbon-ui.md)
+
+          The survey folder is $DIR. View each image listed in its index.md by its file name in that folder.$srcnote
+          ----- index.md ($TAG) -----
+          $(cat "$DIR/index.md")
+          $vsnote"
+          fi
+          deny=$(jq -c '.permissions.deny += ($ARGS.positional | map("read_file(\(.))", "view_file(\(.))"))' \
+            --args /home/gk1016/actions-runner-*/.credentials* <<< "${AGY_DENY//\$CI_HOME/$CI_HOME}")
+          rc=0
+          env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u GITEA_TOKEN -u GITHUB_TOKEN \
+            -u FORGE_TOKEN -u DISPATCH_TOKEN -u HOOK HOME="$CI_HOME" \
+            "$AGY" -p "$prompt" --model "$CARBON_MODEL" --output-format json --print-timeout "$limit" \
+            --sandbox --add-dir . --settings "$deny" \
+            < /dev/null > "$RUNNER_TEMP/carbon.json" 2> "$RUNNER_TEMP/carbon.err" || rc=$?
+          if [ "$rc" -ne 0 ] || ! jq -e '.status == "SUCCESS" and ((.response // "") | length > 0)' "$RUNNER_TEMP/carbon.json" > /dev/null; then
+            { echo "agy rc=$rc status=$(jq -r '.status // "none"' "$RUNNER_TEMP/carbon.json" 2>/dev/null || echo unparsable)"
+              tail -n 3 "$RUNNER_TEMP/carbon.err"; } | tr '\n' ' ' | cut -c1-300 > "$RUNNER_TEMP/reason"
+            exit 1
+          fi
+          echo "usage: $(jq -c '.usage' "$RUNNER_TEMP/carbon.json") duration_s: $(jq -r '.duration_seconds' "$RUNNER_TEMP/carbon.json")" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+
+      - if: steps.plan.outputs.skip == 'false' && steps.agy.outcome == 'success'
+        env:
+          FORGE_TOKEN: ${{ github.token }}
+          ISSUE: ${{ steps.main.outputs.issue }}
+          KIND: ${{ steps.args.outputs.kind }}
+          PLAN_PATH: ${{ steps.args.outputs.path }}
+          PROBE: ${{ steps.args.outputs.probe }}
+          SHA: ${{ steps.plan.outputs.sha }}
+          NAME: ${{ steps.plan.outputs.name }}
+          MARKER: ${{ steps.plan.outputs.marker }}
+        run: |
+          set -euo pipefail
+          API="${SERVER_URL%/}/api/v1/repos/$REPO"
+          {
+            if [ "$KIND" = critique ]; then
+              echo "**Carbon critique** of \`$PLAN_PATH\` (blob \`${SHA:0:12}\`, \`$CARBON_MODEL\`)"
+            else
+              kind="Carbon UI critique"; [ "$PROBE" = true ] && kind="Carbon UI probe"
+              echo "**$kind** of survey \`$NAME\` (\`$CARBON_MODEL\`, usage \`$(jq -c '.usage' "$RUNNER_TEMP/carbon.json")\`)"
+            fi
+            echo
+            jq -r '.response' "$RUNNER_TEMP/carbon.json"
+            echo
+            echo "$MARKER"
+          } > "$RUNNER_TEMP/comment.md"
+          python3 -c 'import sys,json;print(json.dumps({"body":open(sys.argv[1]).read()}))' "$RUNNER_TEMP/comment.md" \
+            | curl -sSf -o /dev/null -X POST -H "Authorization: token $FORGE_TOKEN" -H 'Content-Type: application/json' -d @- "$API/issues/$ISSUE/comments"
+
+      - if: failure() || steps.agy.outcome == 'failure'
+        env:
+          FORGE_TOKEN: ${{ github.token }}
+          ISSUE: ${{ steps.main.outputs.issue }}
+        run: |
+          API="${SERVER_URL%/}/api/v1/repos/$REPO"
+          kind=$(printf '%s' "$IN_KIND" | tr -cd 'a-z'); [ "$kind" = ui ] || kind=critique
+          reason=$(cat "$RUNNER_TEMP/reason" 2>/dev/null || echo "see run log")
+          python3 -c 'import sys,json;print(json.dumps({"body":sys.argv[1]}))' "reviewer carbon-$kind failed: $reason (${SERVER_URL%/}/$REPO/actions/runs/$RUN_NUMBER)" \
+            | curl -sSf -o /dev/null -X POST -H "Authorization: token $FORGE_TOKEN" -H 'Content-Type: application/json' -d @- "$API/issues/${ISSUE:-1}/comments"

@@ -335,6 +335,10 @@ jobs:
           fi
           deny=$(jq -c '.permissions.deny += ($ARGS.positional | map("read_file(\(.))", "view_file(\(.))"))' \
             --args /home/gk1016/actions-runner-*/.credentials* <<< "${AGY_DENY//\$CI_HOME/$CI_HOME}")
+          # agy print mode soft-denies any read under .git (it asks to confirm, headless
+          # cannot) and that ends the whole run; the marker sha is already computed, so
+          # drop every .git before agy runs (measured 2026-12-05, runs 16-17 on .git/HEAD).
+          find "$WS" -name .git -prune -exec rm -rf {} +
           rc=0
           env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u GITEA_TOKEN -u GITHUB_TOKEN \
             -u FORGE_TOKEN -u DISPATCH_TOKEN -u HOOK HOME="$CI_HOME" \

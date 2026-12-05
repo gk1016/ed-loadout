@@ -21,6 +21,9 @@ Qt 6 desktop app (`loadout.exe`, `cpp/` + `qml/`) over a Rust core (`rust/`, cra
    (`.gitea/workflows/code-wave-forge.yml`, `kind=release`) pushes main and the `v*`
    tag to the forge, then to GitHub; GitHub `.github/workflows/release.yml` builds
    on that tag and attaches `LOADOUT_Setup.exe` to a GitHub Release (ISSUES OBS-012).
+   Always dispatch the release with an explicit `tag` equal to `v` + the version in
+   `rust/Cargo.toml` (e.g. `v0.3.1`): `release.yml` rejects any other tag, so the lane's
+   default `v0.1.0-beta.N` numbering does not work here.
    GitHub is a force-mirror of forge main: nothing is committed there directly.
    `ship.ps1` only verifies; it cuts no release.
 6. EVO-X2 is the sole build host. devmachine02 is the game machine only, never builds;
